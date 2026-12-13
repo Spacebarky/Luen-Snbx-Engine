@@ -54,7 +54,7 @@ cd Luen-Snbx-Engine
 ```bash
 lua5.4 main.lua
 ```
-**Nix OS**
+### Nix OS
 
 as of december 13 2026 running the raw lua script on nix os fails due to a known issue with the lgi library(Glib GObject boolean error.) Until this is patched in the stable NixOS branch AppImage is the only way to run Luen Snbx Engine.
 
