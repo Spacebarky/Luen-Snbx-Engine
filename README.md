@@ -63,7 +63,7 @@ as of december 13 2026 running the raw lua script on nix os fails due to a known
 2.Make it executable
 
 ```bash
-chmod +x Luen_Snbx_Engine-x86_64.AppImage
+chmod +x Luen_Snbx_Engine-x86_64.appimage
 ```
 
 3. Install the required runtime dependencies and enter a Nix shell
