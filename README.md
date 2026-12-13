@@ -77,7 +77,7 @@ export LD_LIBRARY_PATH="/nix/store/kilskaw9vrklxibmmxfy9mzvpvg05img-gobject-intr
 
 5. Run the AppImage
 ```bash
-appimage-run ~/Downloads/luenstaff/Luen_Snbx_Engine-x86_64.AppImage
+appimage-run ~/Downloads/luenstaff/Luen_Snbx_Engine-x86_64.appimage
 ```
 
 **Note:** Windows has not been tested. Running through WSL may require additional GUI configuration.
