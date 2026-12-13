@@ -72,16 +72,16 @@ nix-shell -p appimage-run gtk3 glib pango harfbuzz gobject-introspection libffi 
 ```
 4. Set the required library paths
 ```bash
-export LD_LIBRARY_PATH="$(nix eval --raw --expr 'let pkgs = import <nixpkgs> {}; in pkgs.lib.makeLibraryPath [ pkgs.gobject-introspection pkgs.libffi pkgs.glib pkgs.gtk3 pkgs.pango pkgs.harfbuzz pkgs.cairo pkgs.fontconfig pkgs.freetype pkgs.gst_all_1.gstreamer pkgs.gst_all_1.gst-plugins-base pkgs.gst_all_1.gst-plugins-good ]')${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LD_LIBRARY_PATH="$(nix eval --impure --raw --expr 'let pkgs = import <nixpkgs> {}; in pkgs.lib.makeLibraryPath [ pkgs.gobject-introspection pkgs.libffi pkgs.glib pkgs.gtk3 pkgs.pango pkgs.harfbuzz pkgs.cairo pkgs.fontconfig pkgs.freetype pkgs.gst_all_1.gstreamer pkgs.gst_all_1.gst-plugins-base pkgs.gst_all_1.gst-plugins-good ]')${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
-export GI_TYPELIB_PATH="$(nix eval --raw --expr 'let pkgs = import <nixpkgs> {}; in pkgs.lib.makeSearchPath "lib/girepository-1.0" [ pkgs.gobject-introspection pkgs.glib pkgs.gtk3 pkgs.pango pkgs.gst_all_1.gstreamer pkgs.gst_all_1.gst-plugins-base pkgs.gst_all_1.gst-plugins-good ]')${GI_TYPELIB_PATH:+:$GI_TYPELIB_PATH}"
+export GI_TYPELIB_PATH="$(nix eval --impure --raw --expr 'let pkgs = import <nixpkgs> {}; in pkgs.lib.makeSearchPath "lib/girepository-1.0" [ pkgs.gobject-introspection pkgs.glib pkgs.gtk3 pkgs.pango pkgs.gst_all_1.gstreamer pkgs.gst_all_1.gst-plugins-base pkgs.gst_all_1.gst-plugins-good ]')${GI_TYPELIB_PATH:+:$GI_TYPELIB_PATH}"
 
 
 ```
 
 5. Run the AppImage
 ```bash
-appimage-run ~/Downloads/luenstaff/Luen_Snbx_Engine-x86_64.appimage
+appimage-run ./Luen_Snbx_Engine-x86_64.appimage
 ```
 
 **Note:** Windows has not been tested. Running through WSL may require additional GUI configuration.
