@@ -83,7 +83,8 @@ export GI_TYPELIB_PATH="$(nix eval --impure --raw --expr 'let pkgs = import <nix
 ```bash
 appimage-run ./Luen_Snbx_Engine-x86_64.appimage
 ```
-**This took 4 days to figure out 😭💔**
+**It took 4 days to figure out how to run Luen on Nix os😭💔**
+
 **Note:** Windows has not been tested. Running through WSL may require additional GUI configuration.
 
 ## Project Status
