@@ -54,6 +54,29 @@ cd Luen-Snbx-Engine
 ```bash
 lua5.4 main.lua
 ```
+**Nix OS**
+as of december 13 2026 running the raw lua script on nix os fails due to a known issue with the lgi library(Glib GObject boolean error.) Until this is patched in the stable NixOS branch AppImage is the only way to run Luen Snbx Engine.
+
+1.Download the Luen Snbx Engine AppImage.
+2.Make it executable
+
+```bash
+chmod +x Luen_Snbx_Engine-x86_64.AppImage
+```
+
+3. Install the required runtime dependencies and enter a Nix shell
+```bash
+nix-shell -p appimage-run gtk3 glib pango harfbuzz gobject-introspection libffi cairo fontconfig freetype gst_all_1.gstreamer gst_all_1.gst-plugins-base gst_all_1.gst-plugins-good
+```
+4. Set the required library paths
+```bash
+export LD_LIBRARY_PATH="/nix/store/kilskaw9vrklxibmmxfy9mzvpvg05img-gobject-introspection-1.86.0/lib:/nix/store/lb2n00r7q8wjx0xxrkmr4iv8xwpraa76-libffi-3.8.0/lib:$LD_LIBRARY_PATH"
+```
+
+5. Run the AppImage
+```bash
+appimage-run ~/Downloads/luenstaff/Luen_Snbx_Engine-x86_64.AppImage
+```
 
 **Note:** Windows has not been tested. Running through WSL may require additional GUI configuration.
 
