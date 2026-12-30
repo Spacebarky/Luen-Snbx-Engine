@@ -6,18 +6,50 @@ local NEAR_PLANE = 0.1
 local FOV = 400
 
 
-local function rotate_point(x, y, z, pitch, roll)
-  local cos_p, sin_p = math.cos(pitch), math.sin(pitch)
+local function rotate_point(x, y, z, pitch, yaw, roll)
+  pitch = pitch or 0
+  yaw = yaw or 0
+  roll = roll or 0
 
-  local y1 = y * cos_p - z * sin_p
-  local z1 = y * sin_p + z * cos_p
+  -- Yaw (Y), then pitch (X), then roll (Z).
+  local cy, sy = math.cos(yaw), math.sin(yaw)
+  local x1 = x * cy + z * sy
+  local z1 = -x * sy + z * cy
 
-  local cos_r, sin_r = math.cos(roll), math.sin(roll)
+  local cp, sp = math.cos(pitch), math.sin(pitch)
+  local y2 = y * cp - z1 * sp
+  local z2 = y * sp + z1 * cp
 
-  local x2 = x * cos_r - y1 * sin_r
-  local y2 = x * sin_r + y1 * cos_r
+  local cr, sr = math.cos(roll), math.sin(roll)
+  local x3 = x1 * cr - y2 * sr
+  local y3 = x1 * sr + y2 * cr
 
-  return x2, y2, z1
+  return x3, y3, z2
+end
+
+local function inverse_rotate_point(x, y, z, pitch, yaw, roll)
+  pitch = pitch or 0
+  yaw = yaw or 0
+  roll = roll or 0
+
+  -- Reverse roll, pitch, and yaw in reverse order.
+  local cr, sr = math.cos(roll), math.sin(roll)
+  local x1 = x * cr + y * sr
+  local y1 = -x * sr + y * cr
+
+  local cp, sp = math.cos(pitch), math.sin(pitch)
+  local y2 = y1 * cp + z * sp
+  local z2 = -y1 * sp + z * cp
+
+  local cy, sy = math.cos(yaw), math.sin(yaw)
+  local x3 = x1 * cy - z2 * sy
+  local z3 = x1 * sy + z2 * cy
+
+  return x3, y2, z3
+end
+
+local function wrap_angle(angle)
+  return (angle + math.pi) % (2 * math.pi) - math.pi
 end
 
 local function add_drawing()
@@ -86,7 +118,9 @@ local function add_drawing()
 
     entities = {},
     custom_draws = {},
-    engine_render_list = {}
+    engine_render_list = {},
+    wind = 0,
+    wind_time = 0
   }
 
 
@@ -100,6 +134,9 @@ local function add_drawing()
 
 
   local PHYSICS_STEP = 0.016
+  local GRAVITY = 18.0                 -- world units / second^2; +Y is down
+  local MAX_LINEAR_SPEED = 18.0
+  local MAX_ANGULAR_SPEED = 8.0
   local MAX_CATCHUP_STEPS = 8
   local MAX_FRAME_DELTA = PHYSICS_STEP * MAX_CATCHUP_STEPS
 
@@ -110,7 +147,6 @@ local function add_drawing()
 
 
   world.spawned_spheres = world.spawned_spheres or {}
-  world._cui_sphere_physics_started = true
 
   local function number_or(value, fallback)
     local n = tonumber(value)
@@ -124,7 +160,75 @@ local function add_drawing()
     return math.max(low, math.min(high, value))
   end
 
+  local function cross(ax, ay, az, bx, by, bz)
+    return ay * bz - az * by,
+           az * bx - ax * bz,
+           ax * by - ay * bx
+  end
 
+  local function dot(ax, ay, az, bx, by, bz)
+    return ax * bx + ay * by + az * bz
+  end
+
+  local function body_inverse_inertia(body, tx, ty, tz)
+    if not body.dynamic or body.is_player then
+      return 0, 0, 0
+    end
+
+    if body.shape == "sphere" then
+      return tx * body.inv_inertia,
+             ty * body.inv_inertia,
+             tz * body.inv_inertia
+    end
+
+    local ref = body.ref
+    local pitch = number_or(ref.pitch, 0)
+    local yaw = number_or(ref.yaw, 0)
+    local roll = number_or(ref.roll, 0)
+
+    local lx, ly, lz = inverse_rotate_point(
+      tx, ty, tz, pitch, yaw, roll
+    )
+    lx = lx * body.inv_inertia_x
+    ly = ly * body.inv_inertia_y
+    lz = lz * body.inv_inertia_z
+
+    return rotate_point(lx, ly, lz, pitch, yaw, roll)
+  end
+
+  local function angular_velocity(body)
+    if body.is_player then
+      return 0, 0, 0
+    end
+
+    local ref = body.ref
+    return number_or(ref.wx, 0),
+           number_or(ref.wy, 0),
+           number_or(ref.wz, 0)
+  end
+
+  local function set_angular_velocity(body, wx, wy, wz)
+    if body.is_player then
+      return
+    end
+    body.ref.wx, body.ref.wy, body.ref.wz = wx, wy, wz
+  end
+
+  local body_velocity
+
+  local function point_velocity(body, rx, ry, rz)
+    local vx, vy, vz = body_velocity(body)
+    local wx, wy, wz = angular_velocity(body)
+    local ox, oy, oz = cross(wx, wy, wz, rx, ry, rz)
+    return vx + ox, vy + oy, vz + oz
+  end
+
+  local function angular_effective_mass(body, rx, ry, rz, nx, ny, nz)
+    local cx, cy, cz = cross(rx, ry, rz, nx, ny, nz)
+    local ix, iy, iz = body_inverse_inertia(body, cx, cy, cz)
+    local tx, ty, tz = cross(ix, iy, iz, rx, ry, rz)
+    return dot(nx, ny, nz, tx, ty, tz)
+  end
 
   local function get_box_half_extents(box, defaults)
     defaults = defaults or {}
@@ -134,11 +238,12 @@ local function add_drawing()
     local hd = math.abs(number_or(box.d or box.depth, defaults.d or 1)) * 0.5
 
     local pitch = number_or(box.pitch, 0)
+    local yaw = number_or(box.yaw, 0)
     local roll = number_or(box.roll, 0)
 
-    local ax, ay, az = rotate_point(1, 0, 0, pitch, roll)
-    local bx, by, bz = rotate_point(0, 1, 0, pitch, roll)
-    local cx, cy, cz = rotate_point(0, 0, 1, pitch, roll)
+    local ax, ay, az = rotate_point(1, 0, 0, pitch, yaw, roll)
+    local bx, by, bz = rotate_point(0, 1, 0, pitch, yaw, roll)
+    local cx, cy, cz = rotate_point(0, 0, 1, pitch, yaw, roll)
 
     return {
       x = math.abs(ax) * hw + math.abs(bx) * hh + math.abs(cx) * hd,
@@ -154,20 +259,30 @@ local function add_drawing()
       d = 1
     })
 
+    local width = math.abs(number_or(box.w or box.width, 1))
+    local height = math.abs(number_or(box.h or box.height, 1))
+    local depth = math.abs(number_or(box.d or box.depth, 1))
     local inverse_mass = 0
+    local mass = 0
 
     if is_dynamic then
-      local mass = number_or(box.mass, nil)
+      mass = number_or(box.mass, nil)
       if not mass or mass <= 0 then
-        mass = math.max(0.1,
-          math.abs(number_or(box.w, 1) *
-                   number_or(box.h, 1) *
-                   number_or(box.d, 1)))
+        mass = math.max(0.1, width * height * depth)
       end
       inverse_mass = 1 / mass
     elseif is_player then
-      local mass = number_or(box.collision_mass or box.mass, 1)
+      mass = number_or(box.collision_mass or box.mass, 1)
       inverse_mass = 1 / math.max(0.1, mass)
+    end
+
+    local inertia_x = 1
+    local inertia_y = 1
+    local inertia_z = 1
+    if is_dynamic then
+      inertia_x = math.max(0.0001, mass * (height * height + depth * depth) / 12)
+      inertia_y = math.max(0.0001, mass * (width * width + depth * depth) / 12)
+      inertia_z = math.max(0.0001, mass * (width * width + height * height) / 12)
     end
 
     return {
@@ -175,6 +290,9 @@ local function add_drawing()
       shape = "box",
       extents = extents,
       inv_mass = inverse_mass,
+      inv_inertia_x = is_dynamic and (1 / inertia_x) or 0,
+      inv_inertia_y = is_dynamic and (1 / inertia_y) or 0,
+      inv_inertia_z = is_dynamic and (1 / inertia_z) or 0,
       dynamic = is_dynamic,
       is_player = is_player or false,
       kin_vx = 0,
@@ -186,12 +304,15 @@ local function add_drawing()
   local function make_sphere_body(sphere)
     local radius = math.max(0.01, number_or(sphere.radius, 0.75))
     local mass = number_or(sphere.mass, (4 / 3) * math.pi * radius ^ 3)
+    mass = math.max(0.1, mass)
+    local inertia = math.max(0.0001, 0.4 * mass * radius * radius)
 
     return {
       ref = sphere,
       shape = "sphere",
       radius = radius,
-      inv_mass = 1 / math.max(0.1, mass),
+      inv_mass = 1 / mass,
+      inv_inertia = 1 / inertia,
       dynamic = true,
       is_player = false,
       kin_vx = 0,
@@ -200,7 +321,7 @@ local function add_drawing()
     }
   end
 
-  local function body_velocity(body)
+  body_velocity = function(body)
     local ref = body.ref
 
     if body.is_player then
@@ -237,6 +358,26 @@ local function add_drawing()
     body.ref.z = body.ref.z + dz
   end
 
+  local function box_support_point(body, dx, dy, dz)
+    local box = body.ref
+    local hw = math.abs(number_or(box.w or box.width, 1)) * 0.5
+    local hh = math.abs(number_or(box.h or box.height, 1)) * 0.5
+    local hd = math.abs(number_or(box.d or box.depth, 1)) * 0.5
+    local pitch = number_or(box.pitch, 0)
+    local yaw = number_or(box.yaw, 0)
+    local roll = number_or(box.roll, 0)
+
+    local lx, ly, lz = inverse_rotate_point(dx, dy, dz, pitch, yaw, roll)
+    -- If an axis is almost horizontal, average over that face/edge instead
+    -- of arbitrarily selecting a corner. A tilted cube then contacts on its
+    -- actual lower edge/corner and can naturally settle onto another face.
+    local sx = math.abs(lx) > 0.025 and (lx > 0 and hw or -hw) or 0
+    local sy = math.abs(ly) > 0.025 and (ly > 0 and hh or -hh) or 0
+    local sz = math.abs(lz) > 0.025 and (lz > 0 and hd or -hd) or 0
+    local ox, oy, oz = rotate_point(sx, sy, sz, pitch, yaw, roll)
+    return box.x + ox, box.y + oy, box.z + oz
+  end
+
   local function box_box_contact(a, b)
     local ea = a.extents
     local eb = b.extents
@@ -253,15 +394,43 @@ local function add_drawing()
       return nil
     end
 
+    local nx, ny, nz, penetration
     if overlap_x <= overlap_y and overlap_x <= overlap_z then
-      return dx >= 0 and 1 or -1, 0, 0, overlap_x
+      nx, ny, nz, penetration = dx >= 0 and 1 or -1, 0, 0, overlap_x
     elseif overlap_y <= overlap_x and overlap_y <= overlap_z then
-      return 0, dy >= 0 and 1 or -1, 0, overlap_y
+      nx, ny, nz, penetration = 0, dy >= 0 and 1 or -1, 0, overlap_y
     else
-      return 0, 0, dz >= 0 and 1 or -1, overlap_z
+      nx, ny, nz, penetration = 0, 0, dz >= 0 and 1 or -1, overlap_z
     end
-  end
 
+    local min_x = math.max(a.ref.x - ea.x, b.ref.x - eb.x)
+    local max_x = math.min(a.ref.x + ea.x, b.ref.x + eb.x)
+    local min_y = math.max(a.ref.y - ea.y, b.ref.y - eb.y)
+    local max_y = math.min(a.ref.y + ea.y, b.ref.y + eb.y)
+    local min_z = math.max(a.ref.z - ea.z, b.ref.z - eb.z)
+    local max_z = math.min(a.ref.z + ea.z, b.ref.z + eb.z)
+
+    local px = (min_x + max_x) * 0.5
+    local py = (min_y + max_y) * 0.5
+    local pz = (min_z + max_z) * 0.5
+
+    -- For floor/ceiling contacts, use the dynamic box's real support patch.
+    -- This avoids fake torque on a flat cube, but gives a tilted cube an
+    -- off-centre edge/corner contact so it can tip onto another face.
+    if math.abs(ny) > 0.5 then
+      if a.dynamic and not b.dynamic then
+        px, py, pz = box_support_point(a, nx, ny, nz)
+      elseif b.dynamic and not a.dynamic then
+        px, py, pz = box_support_point(b, -nx, -ny, -nz)
+      elseif a.dynamic and b.dynamic then
+        local ax, ay, az = box_support_point(a, nx, ny, nz)
+        local bx, by, bz = box_support_point(b, -nx, -ny, -nz)
+        px, py, pz = (ax + bx) * 0.5, (ay + by) * 0.5, (az + bz) * 0.5
+      end
+    end
+
+    return nx, ny, nz, penetration, px, py, pz
+  end
 
   local function sphere_box_contact(sphere_body, box_body)
     local sphere = sphere_body.ref
@@ -275,7 +444,6 @@ local function add_drawing()
     local closest_x = clamp(sphere.x, min_x, max_x)
     local closest_y = clamp(sphere.y, min_y, max_y)
     local closest_z = clamp(sphere.z, min_z, max_z)
-
     local dx = closest_x - sphere.x
     local dy = closest_y - sphere.y
     local dz = closest_z - sphere.z
@@ -289,28 +457,29 @@ local function add_drawing()
     if distance_sq > 0.00000001 then
       local distance = math.sqrt(distance_sq)
       return dx / distance, dy / distance, dz / distance,
-             radius - distance
+             radius - distance, closest_x, closest_y, closest_z
     end
 
-
-
+    -- The sphere centre is inside the box: use its nearest face.
     local local_x = sphere.x - box.x
     local local_y = sphere.y - box.y
     local local_z = sphere.z - box.z
-
     local face_x = e.x - math.abs(local_x)
     local face_y = e.y - math.abs(local_y)
     local face_z = e.z - math.abs(local_z)
 
     if face_x <= face_y and face_x <= face_z then
       local sign = local_x >= 0 and 1 or -1
-      return -sign, 0, 0, radius + face_x
+      return -sign, 0, 0, radius + face_x,
+             box.x + sign * e.x, sphere.y, sphere.z
     elseif face_y <= face_x and face_y <= face_z then
       local sign = local_y >= 0 and 1 or -1
-      return 0, -sign, 0, radius + face_y
+      return 0, -sign, 0, radius + face_y,
+             sphere.x, box.y + sign * e.y, sphere.z
     else
       local sign = local_z >= 0 and 1 or -1
-      return 0, 0, -sign, radius + face_z
+      return 0, 0, -sign, radius + face_z,
+             sphere.x, sphere.y, box.z + sign * e.z
     end
   end
 
@@ -326,29 +495,68 @@ local function add_drawing()
     end
 
     if distance_sq <= 0.00000001 then
-      return 1, 0, 0, radius_sum
+      return 1, 0, 0, radius_sum,
+             a.ref.x + a.radius, a.ref.y, a.ref.z
     end
 
     local distance = math.sqrt(distance_sq)
-    return dx / distance, dy / distance, dz / distance,
-           radius_sum - distance
+    local nx, ny, nz = dx / distance, dy / distance, dz / distance
+    return nx, ny, nz, radius_sum - distance,
+           a.ref.x + nx * a.radius,
+           a.ref.y + ny * a.radius,
+           a.ref.z + nz * a.radius
   end
 
 
 
-  local PLAYER_PUSH_STRENGTH = 0.35
+  local PLAYER_PUSH_STRENGTH = 0.65
   local PLAYER_PUSH_MAX_SPEED_PER_STEP = 0.20
 
 
 
-  local function resolve_contact(a, b, nx, ny, nz, penetration)
+  local function apply_contact_impulse(a, b, jx, jy, jz,
+                                       rax, ray, raz, rbx, rby, rbz,
+                                       suppress_a_angular, suppress_b_angular)
+    if a.inv_mass > 0 then
+      local avx, avy, avz = body_velocity(a)
+      set_body_velocity(a,
+        avx - jx * a.inv_mass,
+        avy - jy * a.inv_mass,
+        avz - jz * a.inv_mass)
+
+      if not suppress_a_angular then
+        local tx, ty, tz = cross(rax, ray, raz, jx, jy, jz)
+        local dwx, dwy, dwz = body_inverse_inertia(a, tx, ty, tz)
+        local wx, wy, wz = angular_velocity(a)
+        set_angular_velocity(a, wx - dwx, wy - dwy, wz - dwz)
+      end
+    end
+
+    if b.inv_mass > 0 then
+      local bvx, bvy, bvz = body_velocity(b)
+      set_body_velocity(b,
+        bvx + jx * b.inv_mass,
+        bvy + jy * b.inv_mass,
+        bvz + jz * b.inv_mass)
+
+      if not suppress_b_angular then
+        local tx, ty, tz = cross(rbx, rby, rbz, jx, jy, jz)
+        local dwx, dwy, dwz = body_inverse_inertia(b, tx, ty, tz)
+        local wx, wy, wz = angular_velocity(b)
+        set_angular_velocity(b, wx + dwx, wy + dwy, wz + dwz)
+      end
+    end
+  end
+
+  local function resolve_contact(a, b, nx, ny, nz,
+                                 penetration, px, py, pz)
     local inverse_mass_sum = a.inv_mass + b.inv_mass
     if inverse_mass_sum <= 0 then
       return
     end
 
-    local slop = 0.001
-    local correction_percent = 0.82
+    local slop = 0.002
+    local correction_percent = 0.72
     local correction = math.max(penetration - slop, 0) *
                        correction_percent / inverse_mass_sum
 
@@ -358,7 +566,6 @@ local function add_drawing()
         -ny * correction * a.inv_mass,
         -nz * correction * a.inv_mass)
     end
-
     if b.inv_mass > 0 then
       move_body(b,
         nx * correction * b.inv_mass,
@@ -366,40 +573,114 @@ local function add_drawing()
         nz * correction * b.inv_mass)
     end
 
-    local avx, avy, avz = body_velocity(a)
-    local bvx, bvy, bvz = body_velocity(b)
+    px = number_or(px, (a.ref.x + b.ref.x) * 0.5)
+    py = number_or(py, (a.ref.y + b.ref.y) * 0.5)
+    pz = number_or(pz, (a.ref.z + b.ref.z) * 0.5)
 
-    local rvx = bvx - avx
-    local rvy = bvy - avy
-    local rvz = bvz - avz
-    local velocity_along_normal = rvx * nx + rvy * ny + rvz * nz
+    local rax, ray, raz = px - a.ref.x, py - a.ref.y, pz - a.ref.z
+    local rbx, rby, rbz = px - b.ref.x, py - b.ref.y, pz - b.ref.z
+
+    local avx, avy, avz = point_velocity(a, rax, ray, raz)
+    local bvx, bvy, bvz = point_velocity(b, rbx, rby, rbz)
+    local rvx, rvy, rvz = bvx - avx, bvy - avy, bvz - avz
+    local velocity_along_normal = dot(rvx, rvy, rvz, nx, ny, nz)
+    local is_player_contact = a.is_player or b.is_player
+
+    -- Count a sustained push even after the cube has matched the player's
+    -- speed (at that point relative impact speed is nearly zero).
+    if is_player_contact and math.abs(ny) < 0.45 then
+      if a.is_player and b.dynamic and b.shape == "box" then
+        local pvx, _, pvz = body_velocity(a)
+        if pvx * nx + pvz * nz > 1.0 then
+          b.ref._player_pushing_this_step = true
+          b.ref._player_push_last_seen = world.wind_time or 0
+        end
+      elseif b.is_player and a.dynamic and a.shape == "box" then
+        local pvx, _, pvz = body_velocity(b)
+        if -(pvx * nx + pvz * nz) > 1.0 then
+          a.ref._player_pushing_this_step = true
+          a.ref._player_push_last_seen = world.wind_time or 0
+        end
+      end
+    end
 
     if velocity_along_normal >= 0 then
       return
     end
 
-    local is_player_contact = a.is_player or b.is_player
-    local restitution = is_player_contact and 0.02 or 0.12
-    local impulse_scale = is_player_contact and PLAYER_PUSH_STRENGTH or 1
-    local impulse = -(1 + restitution) * velocity_along_normal /
-                    inverse_mass_sum * impulse_scale
+    local impact_speed = -velocity_along_normal
 
-    local impulse_x = impulse * nx
-    local impulse_y = impulse * ny
-    local impulse_z = impulse * nz
+    local restitution_a = number_or(a.ref.restitution, 0.10)
+    local restitution_b = number_or(b.ref.restitution, 0.10)
+    -- Do not keep tiny resting contacts bouncing forever.
+    local restitution = impact_speed > 1.0 and
+      (is_player_contact and 0.01 or math.max(restitution_a, restitution_b)) or 0
 
-    if a.inv_mass > 0 then
-      set_body_velocity(a,
-        avx - impulse_x * a.inv_mass,
-        avy - impulse_y * a.inv_mass,
-        avz - impulse_z * a.inv_mass)
+    local ra_mass = angular_effective_mass(a, rax, ray, raz, nx, ny, nz)
+    local rb_mass = angular_effective_mass(b, rbx, rby, rbz, nx, ny, nz)
+    local denominator = inverse_mass_sum + ra_mass + rb_mass
+    if denominator <= 0.00000001 then
+      return
     end
 
-    if b.inv_mass > 0 then
-      set_body_velocity(b,
-        bvx + impulse_x * b.inv_mass,
-        bvy + impulse_y * b.inv_mass,
-        bvz + impulse_z * b.inv_mass)
+    local impulse_scale = is_player_contact and PLAYER_PUSH_STRENGTH or 1
+    local normal_impulse = -(1 + restitution) * velocity_along_normal /
+                           denominator * impulse_scale
+    local jx, jy, jz = nx * normal_impulse, ny * normal_impulse, nz * normal_impulse
+
+    -- Before the one-second push threshold, a player can slide a cube but
+    -- cannot spin it. Non-player landing impacts may still tip it naturally.
+    local suppress_a_player_spin = is_player_contact and a.shape == "box" and
+                                   not a.is_player and not a.ref._roll_unlocked
+    local suppress_b_player_spin = is_player_contact and b.shape == "box" and
+                                   not b.is_player and not b.ref._roll_unlocked
+    apply_contact_impulse(a, b, jx, jy, jz,
+      rax, ray, raz, rbx, rby, rbz,
+      suppress_a_player_spin, suppress_b_player_spin)
+
+    -- Tangential friction transfers motion into sphere spin. For a locked
+    -- cube it remains sliding friction until the player has pushed >1 second.
+    avx, avy, avz = point_velocity(a, rax, ray, raz)
+    bvx, bvy, bvz = point_velocity(b, rbx, rby, rbz)
+    rvx, rvy, rvz = bvx - avx, bvy - avy, bvz - avz
+
+    local normal_speed = dot(rvx, rvy, rvz, nx, ny, nz)
+    local tx = rvx - nx * normal_speed
+    local ty = rvy - ny * normal_speed
+    local tz = rvz - nz * normal_speed
+    local tangent_length = math.sqrt(tx * tx + ty * ty + tz * tz)
+
+    if tangent_length > 0.000001 then
+      tx, ty, tz = tx / tangent_length, ty / tangent_length, tz / tangent_length
+      local tangent_denominator = inverse_mass_sum +
+        angular_effective_mass(a, rax, ray, raz, tx, ty, tz) +
+        angular_effective_mass(b, rbx, rby, rbz, tx, ty, tz)
+
+      if tangent_denominator > 0.00000001 then
+        local tangent_impulse = -dot(rvx, rvy, rvz, tx, ty, tz) /
+                                tangent_denominator * impulse_scale
+        local friction_a = math.max(0, number_or(a.ref.friction, 0.55))
+        local friction_b = math.max(0, number_or(b.ref.friction, 0.55))
+        if a.shape == "box" and a.ref._roll_unlocked then
+          friction_a = math.max(friction_a, 0.55)
+        end
+        if b.shape == "box" and b.ref._roll_unlocked then
+          friction_b = math.max(friction_b, 0.55)
+        end
+        local friction = math.sqrt(friction_a * friction_b)
+        local max_friction = friction * math.abs(normal_impulse)
+        tangent_impulse = clamp(tangent_impulse, -max_friction, max_friction)
+
+        -- Keep direct player pushes from spinning a locked cube, but allow
+        -- real non-player impacts and floor friction to create torque from
+        -- the body's actual linear impact velocity.
+        local suppress_a_roll = a.shape == "box" and not a.ref._roll_unlocked and is_player_contact
+        local suppress_b_roll = b.shape == "box" and not b.ref._roll_unlocked and is_player_contact
+        apply_contact_impulse(a, b,
+          tx * tangent_impulse, ty * tangent_impulse, tz * tangent_impulse,
+          rax, ray, raz, rbx, rby, rbz,
+          suppress_a_roll, suppress_b_roll)
+      end
     end
   end
 
@@ -408,90 +689,130 @@ local function add_drawing()
       return
     end
 
-    local nx, ny, nz, penetration
-
+    local nx, ny, nz, penetration, px, py, pz
     if a.shape == "box" and b.shape == "box" then
-      nx, ny, nz, penetration = box_box_contact(a, b)
+      nx, ny, nz, penetration, px, py, pz = box_box_contact(a, b)
     elseif a.shape == "sphere" and b.shape == "box" then
-      nx, ny, nz, penetration = sphere_box_contact(a, b)
+      nx, ny, nz, penetration, px, py, pz = sphere_box_contact(a, b)
     elseif a.shape == "box" and b.shape == "sphere" then
-      nx, ny, nz, penetration = sphere_box_contact(b, a)
-      if nx then
-        nx, ny, nz = -nx, -ny, -nz
-      end
+      nx, ny, nz, penetration, px, py, pz = sphere_box_contact(b, a)
+      if nx then nx, ny, nz = -nx, -ny, -nz end
     else
-      nx, ny, nz, penetration = sphere_sphere_contact(a, b)
+      nx, ny, nz, penetration, px, py, pz = sphere_sphere_contact(a, b)
     end
 
     if nx then
-      resolve_contact(a, b, nx, ny, nz, penetration)
+      -- +Y is down. The dynamic body is supported when the contact normal
+      -- points upward on it.
+      if a.dynamic and ny > 0.5 then a.ref._grounded = true end
+      if b.dynamic and ny < -0.5 then b.ref._grounded = true end
+      resolve_contact(a, b, nx, ny, nz, penetration, px, py, pz)
     end
   end
 
   local function update_physics_step()
     world.spawned_spheres = world.spawned_spheres or {}
+    world.wind_time = (world.wind_time or 0) + PHYSICS_STEP
+    local dt = PHYSICS_STEP
+    local wind = clamp(number_or(world.wind, 0), -10, 10)
+    local air_linear_damping = math.exp(-0.035 * dt)
+    local air_angular_damping = math.exp(-0.10 * dt)
 
+    -- Reset contact/push flags before integration; the solver sets them again.
+    for i = 2, #world.colliders do
+      local box = world.colliders[i]
+      if box.vy ~= nil then
+        box._grounded = false
+        box._player_pushing_this_step = false
+      end
+    end
+    for _, sphere in ipairs(world.spawned_spheres) do
+      sphere._grounded = false
+    end
 
-
+    -- Boxes use metres-per-second style velocities, not per-frame velocity.
     for i = #world.colliders, 2, -1 do
       local box = world.colliders[i]
-
       if box.vy ~= nil then
-        box.vx = number_or(box.vx, 0)
-        box.vy = number_or(box.vy, 0) + 0.04
-        box.vz = number_or(box.vz, 0)
-        box.vp = number_or(box.vp, 0)
-        box.vr = number_or(box.vr, 0)
+        local mass = math.max(0.1, number_or(box.mass,
+          math.abs(number_or(box.w, 1) * number_or(box.h, 1) * number_or(box.d, 1))))
+        local exposed_area = math.max(0.01, math.abs(
+          number_or(box.h, 1) * number_or(box.d, 1)))
+        local wind_accel = wind * 0.65 * exposed_area / mass
 
-        box.x = box.x + box.vx
-        box.y = box.y + box.vy
-        box.z = box.z + box.vz
+        box.vx = clamp(number_or(box.vx, 0) + wind_accel * dt, -MAX_LINEAR_SPEED, MAX_LINEAR_SPEED)
+        box.vy = clamp(number_or(box.vy, 0) + GRAVITY * dt, -MAX_LINEAR_SPEED, MAX_LINEAR_SPEED)
+        box.vz = clamp(number_or(box.vz, 0), -MAX_LINEAR_SPEED, MAX_LINEAR_SPEED)
 
-        box.pitch = number_or(box.pitch, 0) + box.vp
-        box.roll = number_or(box.roll, 0) + box.vr
+        box.wx = number_or(box.wx, number_or(box.vp, 0))
+        box.wy = number_or(box.wy, 0)
+        box.wz = number_or(box.wz, number_or(box.vr, 0))
+        box.wx = clamp(box.wx, -MAX_ANGULAR_SPEED, MAX_ANGULAR_SPEED)
+        box.wy = clamp(box.wy, -MAX_ANGULAR_SPEED, MAX_ANGULAR_SPEED)
+        box.wz = clamp(box.wz, -MAX_ANGULAR_SPEED, MAX_ANGULAR_SPEED)
 
-        box.vx = box.vx * 0.90
-        box.vz = box.vz * 0.90
-        box.vp = box.vp * 0.85
-        box.vr = box.vr * 0.85
+        box.x = box.x + box.vx * dt
+        box.y = box.y + box.vy * dt
+        box.z = box.z + box.vz * dt
 
-        if box.y > 50 and
-           (math.abs(box.x) > 15 or math.abs(box.z) > 15) then
+        box.pitch = wrap_angle(number_or(box.pitch, 0) + box.wx * dt)
+        box.yaw = wrap_angle(number_or(box.yaw, 0) + box.wy * dt)
+        box.roll = wrap_angle(number_or(box.roll, 0) + box.wz * dt)
+
+        box.vx = box.vx * air_linear_damping
+        box.vz = box.vz * air_linear_damping
+        box.wx = box.wx * air_angular_damping
+        box.wy = box.wy * air_angular_damping
+        box.wz = box.wz * air_angular_damping
+        box.vp, box.vr = box.wx, box.wz
+
+        if box.y > 50 and (math.abs(box.x) > 15 or math.abs(box.z) > 15) then
           table.remove(world.colliders, i)
         end
       end
     end
 
-
-
+    -- Spheres get a stronger aerodynamic response and an off-centre wind
+    -- torque, so wind makes them roll faster than the non-rolling cube.
     for i = #world.spawned_spheres, 1, -1 do
       local sphere = world.spawned_spheres[i]
       local radius = math.max(0.01, number_or(sphere.radius, 0.75))
+      local mass = math.max(0.1, number_or(sphere.mass, (4 / 3) * math.pi * radius ^ 3))
+      local area = math.pi * radius * radius
+      local wind_accel = wind * 0.65 * (area / mass) * 1.45
 
-      sphere.vx = number_or(sphere.vx, 0)
-      sphere.vy = number_or(sphere.vy, 0) + 0.04
-      sphere.vz = number_or(sphere.vz, 0)
+      sphere.vx = clamp(number_or(sphere.vx, 0) + wind_accel * dt, -MAX_LINEAR_SPEED, MAX_LINEAR_SPEED)
+      sphere.vy = clamp(number_or(sphere.vy, 0) + GRAVITY * dt, -MAX_LINEAR_SPEED, MAX_LINEAR_SPEED)
+      sphere.vz = clamp(number_or(sphere.vz, 0), -MAX_LINEAR_SPEED, MAX_LINEAR_SPEED)
 
-      sphere.x = sphere.x + sphere.vx
-      sphere.y = sphere.y + sphere.vy
-      sphere.z = sphere.z + sphere.vz
+      sphere.wx = number_or(sphere.wx, 0)
+      sphere.wy = number_or(sphere.wy, 0)
+      sphere.wz = number_or(sphere.wz, 0) + (wind_accel * 0.45 / radius) * dt
+      sphere.wz = clamp(sphere.wz, -MAX_ANGULAR_SPEED, MAX_ANGULAR_SPEED)
 
-      sphere.vx = sphere.vx * 0.90
-      sphere.vz = sphere.vz * 0.90
+      sphere.x = sphere.x + sphere.vx * dt
+      sphere.y = sphere.y + sphere.vy * dt
+      sphere.z = sphere.z + sphere.vz * dt
+      sphere.pitch = wrap_angle(number_or(sphere.pitch, 0) + sphere.wx * dt)
+      sphere.yaw = wrap_angle(number_or(sphere.yaw, 0) + sphere.wy * dt)
+      sphere.roll = wrap_angle(number_or(sphere.roll, 0) + sphere.wz * dt)
 
-      if sphere.y > 50 and
-         (math.abs(sphere.x) > 15 or math.abs(sphere.z) > 15) then
+      sphere.vx = sphere.vx * air_linear_damping
+      sphere.vz = sphere.vz * air_linear_damping
+      sphere.wx = sphere.wx * air_angular_damping
+      sphere.wy = sphere.wy * air_angular_damping
+      sphere.wz = sphere.wz * air_angular_damping
+
+      if sphere.y > 50 and (math.abs(sphere.x) > 15 or math.abs(sphere.z) > 15) then
         table.remove(world.spawned_spheres, i)
       end
     end
-
 
     local box_bodies = {}
     for _, box in ipairs(world.colliders) do
       if box.x ~= nil and box.y ~= nil and box.z ~= nil and
          box.w ~= nil and box.h ~= nil and box.d ~= nil then
-        box_bodies[#box_bodies + 1] =
-          make_box_body(box, box.vy ~= nil, false)
+        box_bodies[#box_bodies + 1] = make_box_body(box, box.vy ~= nil, false)
       end
     end
 
@@ -502,102 +823,145 @@ local function add_drawing()
       end
     end
 
-
-
-
-    local player = world.player or
-      (world.entities and world.entities[1]) or
-      world.active_camera
+    local player = world.player or (world.entities and world.entities[1]) or world.active_camera
     local player_body = nil
     local player_start_x, player_start_y, player_start_z
 
     if player and player.x ~= nil and player.y ~= nil and player.z ~= nil and
        player.collision_enabled ~= false then
-      player_start_x = player.x
-      player_start_y = player.y
-      player_start_z = player.z
-
+      player_start_x, player_start_y, player_start_z = player.x, player.y, player.z
       local player_size = number_or(player.collision_size or player.size, 1)
       local player_box = {
-        x = player.x,
-        y = player.y,
-        z = player.z,
+        x = player.x, y = player.y, z = player.z,
         w = number_or(player.collision_w or player.w or player.width, player_size),
         h = number_or(player.collision_h or player.h or player.height, player_size),
         d = number_or(player.collision_d or player.d or player.depth, player_size),
         pitch = number_or(player.pitch, 0),
+        yaw = number_or(player.yaw, 0),
         roll = number_or(player.roll, 0),
         collision_mass = player.collision_mass or player.mass
       }
-
       player_body = make_box_body(player_box, false, true)
       player_body.ref = player
-
-
-
-
 
       if player._collision_prev_x ~= nil then
         local dx = player.x - player._collision_prev_x
         local dy = player.y - player._collision_prev_y
         local dz = player.z - player._collision_prev_z
         local moved = math.sqrt(dx * dx + dy * dy + dz * dz)
-
-
-
-        if moved > PLAYER_PUSH_MAX_SPEED_PER_STEP then
-          local scale = PLAYER_PUSH_MAX_SPEED_PER_STEP / moved
+        local max_distance = PLAYER_PUSH_MAX_SPEED_PER_STEP
+        if moved > max_distance then
+          local scale = max_distance / moved
           dx, dy, dz = dx * scale, dy * scale, dz * scale
         end
-
-        player_body.kin_vx = dx
-        player_body.kin_vy = dy
-        player_body.kin_vz = dz
+        player_body.kin_vx = dx / dt
+        player_body.kin_vy = dy / dt
+        player_body.kin_vz = dz / dt
       end
     end
 
-
-
-    local SOLVER_ITERATIONS = 4
-
+    local SOLVER_ITERATIONS = 5
     for iteration = 1, SOLVER_ITERATIONS do
-
       for i = 1, #box_bodies - 1 do
         for j = i + 1, #box_bodies do
           collide_bodies(box_bodies[i], box_bodies[j])
         end
       end
-
-
       for _, sphere_body in ipairs(sphere_bodies) do
         for _, box_body in ipairs(box_bodies) do
           collide_bodies(sphere_body, box_body)
         end
       end
-
-
       for i = 1, #sphere_bodies - 1 do
         for j = i + 1, #sphere_bodies do
           collide_bodies(sphere_bodies[i], sphere_bodies[j])
         end
       end
-
-
-
       if player_body then
         for _, box_body in ipairs(box_bodies) do
-          if box_body.ref ~= player then
-            collide_bodies(player_body, box_body)
-          end
+          if box_body.ref ~= player then collide_bodies(player_body, box_body) end
         end
-
         for _, sphere_body in ipairs(sphere_bodies) do
           collide_bodies(player_body, sphere_body)
         end
       end
     end
 
+    -- Update continuous-push timers once per fixed step, not once per solver
+    -- iteration. A brief bump does not unlock cube rolling.
+    for i = 2, #world.colliders do
+      local box = world.colliders[i]
+      if box.vy ~= nil then
+        if box._player_pushing_this_step then
+          box._player_push_duration = (box._player_push_duration or 0) + dt
+        elseif (world.wind_time or 0) - (box._player_push_last_seen or -10) > 0.10 then
+          -- A few milliseconds of solver separation should not reset a held push.
+          box._player_push_duration = 0
+        end
+        if box._player_push_duration >= 1.0 then
+          box._roll_unlocked = true
+        end
 
+        if box._grounded then
+          local ground_damp = box._roll_unlocked and math.exp(-1.35 * dt) or math.exp(-3.8 * dt)
+          box.vx = box.vx * ground_damp
+          box.vz = box.vz * ground_damp
+
+          if not box._roll_unlocked then
+            local angular_damp = math.exp(-3.0 * dt)
+            box.wx = box.wx * angular_damp
+            box.wy = box.wy * angular_damp
+            box.wz = box.wz * angular_damp
+          else
+            local angular_damp = math.exp(-0.75 * dt)
+            box.wx = box.wx * angular_damp
+            box.wy = box.wy * angular_damp
+            box.wz = box.wz * angular_damp
+
+            -- Once the one-second push has unlocked rolling, couple the
+            -- cube's spin to its travel direction (like a wheel on an edge).
+            if box._player_pushing_this_step then
+              local half_width = math.max(0.2, math.abs(number_or(box.w, 1)) * 0.5)
+              local half_depth = math.max(0.2, math.abs(number_or(box.d, 1)) * 0.5)
+              local target_wx = clamp(-box.vz / half_depth, -2.6, 2.6)
+              local target_wz = clamp(box.vx / half_width, -2.6, 2.6)
+              local blend = clamp(6.0 * dt, 0, 1)
+              box.wx = box.wx + (target_wx - box.wx) * blend
+              box.wz = box.wz + (target_wz - box.wz) * blend
+            end
+          end
+        end
+
+        local horizontal_speed = math.sqrt(box.vx * box.vx + box.vz * box.vz)
+        if horizontal_speed < 0.035 then box.vx, box.vz = 0, 0 end
+        box.wx = clamp(box.wx, -MAX_ANGULAR_SPEED, MAX_ANGULAR_SPEED)
+        box.wy = clamp(box.wy, -MAX_ANGULAR_SPEED, MAX_ANGULAR_SPEED)
+        box.wz = clamp(box.wz, -MAX_ANGULAR_SPEED, MAX_ANGULAR_SPEED)
+        if math.abs(box.wx) < 0.04 then box.wx = 0 end
+        if math.abs(box.wy) < 0.04 then box.wy = 0 end
+        if math.abs(box.wz) < 0.04 then box.wz = 0 end
+        box.vp, box.vr = box.wx, box.wz
+      end
+    end
+
+    for _, sphere in ipairs(world.spawned_spheres) do
+      if sphere._grounded then
+        local ground_damp = math.exp(-0.42 * dt)
+        sphere.vx = sphere.vx * ground_damp
+        sphere.vz = sphere.vz * ground_damp
+        sphere.wx = sphere.wx * math.exp(-0.12 * dt)
+        sphere.wy = sphere.wy * math.exp(-0.12 * dt)
+        sphere.wz = sphere.wz * math.exp(-0.12 * dt)
+      end
+      sphere.wx = clamp(sphere.wx, -MAX_ANGULAR_SPEED, MAX_ANGULAR_SPEED)
+      sphere.wy = clamp(sphere.wy, -MAX_ANGULAR_SPEED, MAX_ANGULAR_SPEED)
+      sphere.wz = clamp(sphere.wz, -MAX_ANGULAR_SPEED, MAX_ANGULAR_SPEED)
+      local speed = math.sqrt(sphere.vx * sphere.vx + sphere.vz * sphere.vz)
+      if speed < 0.02 and math.abs(wind) < 0.01 then sphere.vx, sphere.vz = 0, 0 end
+      if math.abs(sphere.wx) < 0.01 then sphere.wx = 0 end
+      if math.abs(sphere.wy) < 0.01 then sphere.wy = 0 end
+      if math.abs(sphere.wz) < 0.01 then sphere.wz = 0 end
+    end
 
     if player_body then
       local camera = world.active_camera
@@ -605,20 +969,17 @@ local function add_drawing()
         local follows_player =
           math.abs(number_or(camera.x, math.huge) - player_start_x) < 0.75 and
           math.abs(number_or(camera.z, math.huge) - player_start_z) < 0.75
-
         if follows_player then
           camera.x = camera.x + (player.x - player_start_x)
           camera.y = camera.y + (player.y - player_start_y)
           camera.z = camera.z + (player.z - player_start_z)
         end
       end
-
       player._collision_prev_x = player.x
       player._collision_prev_y = player.y
       player._collision_prev_z = player.z
     end
   end
-
 
 
   GLib.timeout_add(GLib.PRIORITY_DEFAULT, 16, function()
@@ -953,6 +1314,60 @@ local function add_drawing()
       return output
     end
 
+    local function clip_shadow_to_floor(points)
+      local clipped = clip_shadow_edge(points, "x", FLOOR_MIN_X, true)
+      clipped = clip_shadow_edge(clipped, "x", FLOOR_MAX_X, false)
+      clipped = clip_shadow_edge(clipped, "z", FLOOR_MIN_Z, true)
+      clipped = clip_shadow_edge(clipped, "z", FLOOR_MAX_Z, false)
+      return clipped
+    end
+
+    -- Dilate a convex shadow by a small world-space distance. Sampling a
+    -- circle around each vertex and taking the hull approximates a true
+    -- polygon offset without depending on the polygon's winding direction.
+    local function expand_shadow_hull(points, distance)
+      if distance <= 0.000001 or #points < 3 then
+        return points
+      end
+
+      local expanded_points = {}
+      local samples = 8
+      for _, point in ipairs(points) do
+        for sample = 0, samples - 1 do
+          local angle = (sample / samples) * math.pi * 2
+          expanded_points[#expanded_points + 1] = {
+            x = point.x + math.cos(angle) * distance,
+            z = point.z + math.sin(angle) * distance
+          }
+        end
+      end
+      return convex_hull_2d(expanded_points)
+    end
+
+    local function add_shadow_layer(hull, alpha)
+      if #hull < 3 then
+        return false
+      end
+
+      local world_polygon = {}
+      for _, point in ipairs(hull) do
+        world_polygon[#world_polygon + 1] = {
+          point.x,
+          SHADOW_FLOOR_Y - SHADOW_Y_EPSILON,
+          point.z
+        }
+      end
+
+      local screen_points, camera_points = project_polygon(world_polygon)
+      add_polygon(
+        screen_points,
+        { 0.018, 0.022, 0.032, alpha },
+        camera_points,
+        true
+      )
+      return true
+    end
+
     local function add_point_light_shadow(world_vertices, strength)
       if not SUN or not SUN.x or not SUN.y or not SUN.z or
          SUN.y >= SHADOW_FLOOR_Y then
@@ -960,7 +1375,16 @@ local function add_drawing()
       end
 
       local projected_points = {}
+      local min_vertex_y = math.huge
+      local center_x, center_y, center_z = 0, 0, 0
+      local valid_vertices = 0
+
       for _, vertex in ipairs(world_vertices) do
+        center_x = center_x + vertex.x
+        center_y = center_y + vertex.y
+        center_z = center_z + vertex.z
+        valid_vertices = valid_vertices + 1
+        min_vertex_y = math.min(min_vertex_y, vertex.y)
 
         if vertex.y >= SUN.y and vertex.y <= SHADOW_FLOOR_Y + 0.001 then
           local denominator = vertex.y - SUN.y
@@ -976,38 +1400,53 @@ local function add_drawing()
         end
       end
 
-      if #projected_points < 3 then
+      if #projected_points < 3 or valid_vertices == 0 then
         return false
       end
 
-      local hull = convex_hull_2d(projected_points)
-      hull = clip_shadow_edge(hull, "x", FLOOR_MIN_X, true)
-      hull = clip_shadow_edge(hull, "x", FLOOR_MAX_X, false)
-      hull = clip_shadow_edge(hull, "z", FLOOR_MIN_Z, true)
-      hull = clip_shadow_edge(hull, "z", FLOOR_MAX_Z, false)
-
+      local hull = clip_shadow_to_floor(convex_hull_2d(projected_points))
       if #hull < 3 then
         return false
       end
 
-      local world_polygon = {}
-      for _, point in ipairs(hull) do
-        world_polygon[#world_polygon + 1] = {
-          point.x,
-          SHADOW_FLOOR_Y - SHADOW_Y_EPSILON,
-          point.z
-        }
+      -- A real area light creates a penumbra that grows with the gap between
+      -- the object and the receiving floor. SUN.radius is the emitter radius;
+      -- the source-to-object distance controls its apparent angular size.
+      center_x = center_x / valid_vertices
+      center_y = center_y / valid_vertices
+      center_z = center_z / valid_vertices
+      local dx = center_x - SUN.x
+      local dy = center_y - SUN.y
+      local dz = center_z - SUN.z
+      local light_distance = math.sqrt(dx * dx + dy * dy + dz * dz)
+      local object_height = math.max(0, SHADOW_FLOOR_Y - min_vertex_y)
+      local source_radius = math.max(0, number_or(SUN.radius, 0))
+      local penumbra = 0
+      if light_distance > 0.001 and source_radius > 0 then
+        penumbra = object_height * source_radius / light_distance
+      end
+      penumbra = math.min(penumbra, 0.75)
+
+      local target_alpha = SHADOW_ALPHA * math.max(0, math.min(1, strength or 1))
+      local layer_count = penumbra > 0.002 and 5 or 1
+      -- Several nested translucent silhouettes approximate the soft edge of
+      -- the sun's penumbra. Their combined opacity preserves the original
+      -- shadow density in the fully occluded centre.
+      local layer_alpha = 1 - math.pow(1 - target_alpha, 1 / layer_count)
+      local added = false
+
+      for layer = layer_count - 1, 0, -1 do
+        local expansion = layer_count > 1 and
+          penumbra * (layer / (layer_count - 1)) or 0
+        local layer_hull = expansion > 0 and
+          expand_shadow_hull(hull, expansion) or hull
+        layer_hull = clip_shadow_to_floor(layer_hull)
+        if add_shadow_layer(layer_hull, layer_alpha) then
+          added = true
+        end
       end
 
-      local screen_points, camera_points = project_polygon(world_polygon)
-      local alpha = SHADOW_ALPHA * math.max(0, math.min(1, strength or 1))
-      add_polygon(
-        screen_points,
-        { 0.018, 0.022, 0.032, alpha },
-        camera_points,
-        true
-      )
-      return true
+      return added
     end
 
     local function add_box_shadow(box)
@@ -1019,6 +1458,7 @@ local function add_drawing()
       local hh = math.abs(number_or(box.h or box.height, 1)) * 0.5
       local hd = math.abs(number_or(box.d or box.depth, 1)) * 0.5
       local pitch = number_or(box.pitch, 0)
+      local yaw = number_or(box.yaw, 0)
       local roll = number_or(box.roll, 0)
       local vertices = {}
 
@@ -1029,7 +1469,7 @@ local function add_drawing()
         { hw,  hh,  hd}, {-hw,  hh,  hd}
       }) do
         local rx, ry, rz = rotate_point(
-          corner[1], corner[2], corner[3], pitch, roll
+          corner[1], corner[2], corner[3], pitch, yaw, roll
         )
         vertices[#vertices + 1] = {
           x = box.x + rx,
@@ -1048,8 +1488,10 @@ local function add_drawing()
 
       local radius = math.max(0.01, number_or(sphere.radius, 0.75))
       local vertices = {}
-      local latitude_steps = 8
-      local longitude_steps = 20
+      -- More surface samples give the projected sphere silhouette a smoother,
+      -- more faithful elliptical outline.
+      local latitude_steps = 12
+      local longitude_steps = 32
 
 
       for latitude = 0, latitude_steps do
@@ -1245,7 +1687,7 @@ local function add_drawing()
           }
 
 
-          if box.pitch and box.roll then
+          if box.pitch ~= nil or box.yaw ~= nil or box.roll ~= nil then
             for k, vert in ipairs(v) do
               local lx = vert[1] - ox
               local ly = vert[2] - by
@@ -1255,6 +1697,7 @@ local function add_drawing()
                 rotate_point(
                   lx, ly, lz,
                   box.pitch,
+                  number_or(box.yaw, 0),
                   box.roll
                 )
 
@@ -1439,7 +1882,13 @@ local function add_drawing()
     end
 
 
+    local wind = clamp(number_or(world.wind, 0), -10, 10)
+    local wind_time = number_or(world.wind_time, 0)
+
     for _, blade in ipairs(world.grass_blades) do
+      local phase = wind_time * 2.4 + blade.x * 0.37 + blade.z * 0.23
+      local flutter = math.sin(phase) * math.abs(wind) * 0.002
+      local tip_shift = (wind * 0.018 + flutter) * blade.h
       local polygon = {
         {
           blade.x - blade.w / 2,
@@ -1452,7 +1901,7 @@ local function add_drawing()
           blade.z
         },
         {
-          blade.x,
+          blade.x + tip_shift,
           2.0 - blade.h,
           blade.z
         }

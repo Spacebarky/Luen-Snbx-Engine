@@ -7,7 +7,12 @@ local function attach_player(drawing, world)
     x = 0, y = -1.0, z = 0,
     vy = 0, is_grounded = false,
     walk_cycle = 0,
-    yaw = 0
+    yaw = 0,
+    collision_w = 0.8,
+    collision_h = 1.8,
+    collision_d = 0.8,
+    collision_mass = 1.0,
+    wind_vx = 0
   }
 
   table.insert(world.entities, player)
@@ -58,8 +63,15 @@ local function attach_player(drawing, world)
     local nx, ny, nz = player.x, player.y, player.z
     local is_moving = false
 
+    local wind = math.max(-10, math.min(10, tonumber(world.wind) or 0))
+    -- Wind drift is integrated in seconds and capped so the player remains controllable.
+    player.wind_vx = (player.wind_vx or 0) + wind * 0.12 * dt
+    player.wind_vx = math.max(-1.8, math.min(1.8, player.wind_vx))
+    player.wind_vx = player.wind_vx * math.exp(-0.75 * dt)
+    nx = nx + player.wind_vx * dt
+
     if keys[32] and player.is_grounded then
-      player.vy = -0.7
+      player.vy = -8.2
       player.is_grounded = false
       keys[32] = false
     end
@@ -69,15 +81,18 @@ local function attach_player(drawing, world)
     if keys[97] or keys[65] then nx = nx - cos_y * speed * dt_scale; nz = nz + sin_y * speed * dt_scale; is_moving = true end
     if keys[100] or keys[68] then nx = nx + cos_y * speed * dt_scale; nz = nz - sin_y * speed * dt_scale; is_moving = true end
 
-    player.vy = player.vy + (0.03 * dt_scale)
-    if player.vy > 1.5 then player.vy = 1.5 end
-    ny = ny + (player.vy * dt_scale)
+    -- World Y points down. Use a real seconds-based gravity velocity so
+    -- the player and spawned rigid bodies share the same gravity scale.
+    player.vy = player.vy + (18.0 * dt)
+    if player.vy > 20.0 then player.vy = 20.0 end
+    ny = ny + (player.vy * dt)
     player.is_grounded = false
 
     local pw, ph, pd = 0.4, 0.9, 0.4
     local p_min_y, p_max_y = ny - ph, ny + ph
 
     for _, box in ipairs(world.colliders) do
+      if box.vy == nil then -- static world geometry; dynamic props use the physics solver
       local bw, bh, bd = box.w / 2, box.h / 2, box.d / 2
       local b_min_x, b_max_x = box.x - bw, box.x + bw
       local b_min_y, b_max_y = box.y - bh, box.y + bh
@@ -90,10 +105,12 @@ local function attach_player(drawing, world)
           ny = b_max_y + ph; player.vy = 0
         end
       end
+      end
     end
 
     p_min_y, p_max_y = ny - ph, ny + ph
     for _, box in ipairs(world.colliders) do
+      if box.vy == nil then
       local bw, bh, bd = box.w / 2, box.h / 2, box.d / 2
       local b_min_x, b_max_x = box.x - bw, box.x + bw
       local b_min_y, b_max_y = box.y - bh, box.y + bh
@@ -102,16 +119,16 @@ local function attach_player(drawing, world)
       if (p_min_y < b_max_y and p_max_y > b_min_y) and (nz - pd < b_max_z and nz + pd > b_min_z) then
         if nx + pw > b_min_x and nx - pw < b_min_x then
 
-          if box.w < 30 then box.x = box.x + (nx + pw - b_min_x) * 1.1 end
           nx = b_min_x - pw
         elseif nx - pw < b_max_x and nx + pw > b_max_x then
-          if box.w < 30 then box.x = box.x - (b_max_x - (nx - pw)) * 1.1 end
           nx = b_max_x + pw
         end
+      end
       end
     end
 
     for _, box in ipairs(world.colliders) do
+      if box.vy == nil then
       local bw, bh, bd = box.w / 2, box.h / 2, box.d / 2
       local b_min_x, b_max_x = box.x - bw, box.x + bw
       local b_min_y, b_max_y = box.y - bh, box.y + bh
@@ -119,23 +136,22 @@ local function attach_player(drawing, world)
 
       if (p_min_y < b_max_y and p_max_y > b_min_y) and (nx - pw < b_max_x and nx + pw > b_min_x) then
         if nz + pd > b_min_z and nz - pd < b_min_z then
-          if box.d < 30 then box.z = box.z + (nz + pd - b_min_z) * 1.1 end
           nz = b_min_z - pd
         elseif nz - pd < b_max_z and nz + pd > b_max_z then
-          if box.d < 30 then box.z = box.z - (b_max_z - (nz - pd)) * 1.1 end
           nz = b_max_z + pd
         end
+      end
       end
     end
 
     if ny > 50 then nx, ny, nz = 0, -1.0, 0; player.vy = 0 end
 
+    local move_dx = nx - player.x
+    local move_dz = nz - player.z
     player.x, player.y, player.z = nx, ny, nz
 
-    if is_moving then
-      local move_dx = nx - player.x
-      local move_dz = nz - player.z
-      if move_dx ~= 0 or move_dz ~= 0 then player.yaw = math.atan2(move_dx, move_dz) end
+    if is_moving and (move_dx ~= 0 or move_dz ~= 0) then
+      player.yaw = math.atan2(move_dx, move_dz)
     end
 
     if is_moving and player.is_grounded then

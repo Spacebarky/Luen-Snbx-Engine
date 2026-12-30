@@ -1,6 +1,5 @@
 local lgi = require("lgi")
 local Gtk = lgi.require("Gtk", "3.0")
-local GLib = lgi.GLib
 
 local M = {}
 
@@ -26,6 +25,23 @@ local sphere_faces = {
     {4, 10, 5}, {4, 5, 3}, {4, 3, 7}, {4, 7, 9}, {4, 9, 10},
     {5, 10, 6}, {3, 5, 12}, {7, 3, 11}, {9, 7, 8}, {10, 9, 2}
 }
+
+local function rotate_point(x, y, z, pitch, yaw, roll)
+    pitch = pitch or 0
+    yaw = yaw or 0
+    roll = roll or 0
+
+    local cy, sy = math.cos(yaw), math.sin(yaw)
+    local x1 = x * cy + z * sy
+    local z1 = -x * sy + z * cy
+
+    local cp, sp = math.cos(pitch), math.sin(pitch)
+    local y2 = y * cp - z1 * sp
+    local z2 = y * sp + z1 * cp
+
+    local cr, sr = math.cos(roll), math.sin(roll)
+    return x1 * cr - y2 * sr, x1 * sr + y2 * cr, z2
+end
 
 for _, vertex in ipairs(sphere_vertices) do
     local length = math.sqrt(
@@ -55,10 +71,18 @@ local function register_sphere_renderer(world)
             local positions = {}
 
             for index, vertex in ipairs(sphere_vertices) do
+                local rx, ry, rz = rotate_point(
+                    vertex[1] * radius,
+                    vertex[2] * radius,
+                    vertex[3] * radius,
+                    sphere.pitch,
+                    sphere.yaw,
+                    sphere.roll
+                )
                 positions[index] = {
-                    sphere.x + vertex[1] * radius,
-                    sphere.y + vertex[2] * radius,
-                    sphere.z + vertex[3] * radius
+                    sphere.x + rx,
+                    sphere.y + ry,
+                    sphere.z + rz
                 }
             end
 
@@ -121,91 +145,42 @@ local function register_sphere_renderer(world)
     end)
 end
 
-local function start_sphere_physics(world, drawing_area)
-    if world._cui_sphere_physics_started then
-        return
-    end
-
-    world._cui_sphere_physics_started = true
-    world.spawned_spheres = world.spawned_spheres or {}
-
-    local PHYSICS_STEP = 0.016
-    local MAX_CATCHUP_STEPS = 8
-    local MAX_FRAME_DELTA = PHYSICS_STEP * MAX_CATCHUP_STEPS
-    local accumulator = 0
-    local last_time = GLib.get_monotonic_time()
-
-    local function update_spheres()
-        for i = #world.spawned_spheres, 1, -1 do
-            local sphere = world.spawned_spheres[i]
-
-            sphere.vy = sphere.vy + 0.04
-
-            sphere.x = sphere.x + sphere.vx
-            sphere.y = sphere.y + sphere.vy
-            sphere.z = sphere.z + sphere.vz
-
-            sphere.vx = sphere.vx * 0.90
-            sphere.vz = sphere.vz * 0.90
-
-            local is_over_floor =
-                math.abs(sphere.x) <= 15 and
-                math.abs(sphere.z) <= 15
-
-            if is_over_floor then
-                if sphere.y + sphere.radius >= 2.0 then
-                    sphere.y = 2.0 - sphere.radius
-                    sphere.vy = 0
-                end
-            elseif sphere.y > 50 then
-                table.remove(world.spawned_spheres, i)
-            end
-        end
-    end
-
-    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 16, function()
-        local now = GLib.get_monotonic_time()
-        local elapsed = (now - last_time) / 1000000
-        last_time = now
-
-        if elapsed < 0 then
-            elapsed = 0
-        elseif elapsed > MAX_FRAME_DELTA then
-            elapsed = MAX_FRAME_DELTA
-        end
-
-        accumulator = math.min(accumulator + elapsed, MAX_FRAME_DELTA)
-
-        local steps = 0
-        while accumulator >= PHYSICS_STEP and steps < MAX_CATCHUP_STEPS do
-            update_spheres()
-            accumulator = accumulator - PHYSICS_STEP
-            steps = steps + 1
-        end
-
-        drawing_area:queue_draw()
-        return true
-    end)
-end
-
-local function get_spawn_position(world)
+local function get_spawn_position(world, half_width, half_height, half_depth, drop_height)
     local player = world.entities and world.entities[1]
     local camera = world.active_camera or {}
 
     local x = (player and tonumber(player.x)) or tonumber(camera.x) or 0
     local z = (player and tonumber(player.z)) or tonumber(camera.z) or 0
     local yaw = (player and tonumber(player.yaw)) or tonumber(camera.rot_y) or 0
-
     local spawn_dist = 3.0
 
-    return
-        x + math.sin(yaw) * spawn_dist,
-        -3.0,
-        z + math.cos(yaw) * spawn_dist
+    local spawn_x = x + math.sin(yaw) * spawn_dist
+    local spawn_z = z + math.cos(yaw) * spawn_dist
+
+    -- The ground is the first collider. Spawn objects just above its top
+    -- instead of dropping them several metres and giving them a hard impact.
+    local floor = world.colliders and world.colliders[1]
+    local floor_top = floor and (floor.y - math.abs(floor.h or 0) * 0.5) or 2.0
+    -- Spawn high enough for a short, visible drop and soft bounce.
+    local spawn_y = floor_top - (half_height or 0.75) - (drop_height or 0.8)
+
+    if floor then
+        local margin_x = half_width or 0.5
+        local margin_z = half_depth or 0.5
+        local min_x = floor.x - math.abs(floor.w or 30) * 0.5 + margin_x
+        local max_x = floor.x + math.abs(floor.w or 30) * 0.5 - margin_x
+        local min_z = floor.z - math.abs(floor.d or 30) * 0.5 + margin_z
+        local max_z = floor.z + math.abs(floor.d or 30) * 0.5 - margin_z
+        spawn_x = math.max(min_x, math.min(max_x, spawn_x))
+        spawn_z = math.max(min_z, math.min(max_z, spawn_z))
+    end
+
+    return spawn_x, spawn_y, spawn_z
 end
 
 function M.add_ui(win, drawing_area, world)
     register_sphere_renderer(world)
+    world.wind = tonumber(world.wind) or 0
 
     local overlay = Gtk.Overlay()
     overlay:set_hexpand(true)
@@ -254,7 +229,7 @@ function M.add_ui(win, drawing_area, world)
     creator_btn.on_clicked = function()
         local dialog = Gtk.Window()
         dialog:set_title("Creator Menu")
-        dialog:set_default_size(320, 260)
+        dialog:set_default_size(340, 380)
         dialog:set_transient_for(win)
         dialog:set_modal(true)
         dialog:set_position(Gtk.WindowPosition.CENTER_ON_PARENT)
@@ -272,11 +247,36 @@ function M.add_ui(win, drawing_area, world)
             drawing_area:grab_focus()
         end
 
+        local wind_label = Gtk.Label { label = "Wind strength  (-10 to +10)" }
+        wind_label:set_xalign(0)
+
+        local wind_adjustment = Gtk.Adjustment {
+            lower = -10,
+            upper = 10,
+            step_increment = 0.5,
+            page_increment = 1,
+            value = math.max(-10, math.min(10, tonumber(world.wind) or 0))
+        }
+        local wind_spin = Gtk.SpinButton {
+            adjustment = wind_adjustment,
+            digits = 1,
+            numeric = true,
+            climb_rate = 0.5
+        }
+        wind_spin:set_tooltip_text("Negative pushes toward -X; positive pushes toward +X. Set 0 for no wind.")
+        wind_spin.on_value_changed = function(widget)
+            world.wind = math.max(-10, math.min(10, widget:get_value()))
+            drawing_area:queue_draw()
+        end
+
+        local wind_hint = Gtk.Label { label = "Negative = -X   |   Positive = +X   |   0 = calm" }
+        wind_hint:set_xalign(0)
+
         local spawn_cube_btn = Gtk.Button()
         spawn_cube_btn:set_label("Spawn Cube")
 
         spawn_cube_btn.on_clicked = function()
-            local spawn_x, spawn_y, spawn_z = get_spawn_position(world)
+            local spawn_x, spawn_y, spawn_z = get_spawn_position(world, 0.9, 1.0, 0.9, 2.5)
 
             world.colliders = world.colliders or {}
             table.insert(world.colliders, {
@@ -289,11 +289,20 @@ function M.add_ui(win, drawing_area, world)
                 r = math.random(),
                 g = math.random(),
                 b = math.random(),
+                mass = 3.375,
+                friction = 0.35,
+                restitution = 0.18,
                 vx = 0,
                 vy = 0,
                 vz = 0,
+                -- Spawn upright and motionless. Rotation must come from
+                -- collision impulses, not a scripted starting wobble.
                 pitch = 0,
+                yaw = 0,
                 roll = 0,
+                wx = 0,
+                wy = 0,
+                wz = 0,
                 vp = 0,
                 vr = 0
             })
@@ -305,7 +314,7 @@ function M.add_ui(win, drawing_area, world)
         spawn_sphere_btn:set_label("Spawn Sphere")
 
         spawn_sphere_btn.on_clicked = function()
-            local spawn_x, spawn_y, spawn_z = get_spawn_position(world)
+            local spawn_x, spawn_y, spawn_z = get_spawn_position(world, 0.85, 0.85, 0.85, 0.8)
 
             world.spawned_spheres = world.spawned_spheres or {}
             table.insert(world.spawned_spheres, {
@@ -313,15 +322,23 @@ function M.add_ui(win, drawing_area, world)
                 y = spawn_y,
                 z = spawn_z,
                 radius = 0.85,
+                mass = (4 / 3) * math.pi * (0.85 ^ 3),
+                friction = 0.78,
+                restitution = 0.55,
                 r = math.random(),
                 g = math.random(),
                 b = math.random(),
                 vx = 0,
                 vy = 0,
-                vz = 0
+                vz = 0,
+                wx = 0,
+                wy = 0,
+                wz = 0,
+                pitch = 0,
+                yaw = 0,
+                roll = 0
             })
 
-            start_sphere_physics(world, drawing_area)
             drawing_area:queue_draw()
             close_dialog()
         end
@@ -330,6 +347,9 @@ function M.add_ui(win, drawing_area, world)
         close_btn:set_label("Close")
         close_btn.on_clicked = close_dialog
 
+        dlg_box:pack_start(wind_label, false, false, 0)
+        dlg_box:pack_start(wind_spin, false, false, 0)
+        dlg_box:pack_start(wind_hint, false, false, 0)
         dlg_box:pack_start(spawn_cube_btn, false, false, 0)
         dlg_box:pack_start(spawn_sphere_btn, false, false, 0)
         dlg_box:pack_start(close_btn, false, false, 0)
