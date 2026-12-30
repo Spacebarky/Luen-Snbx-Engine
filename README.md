@@ -38,7 +38,6 @@ sudo pacman -S lua54 lua54-lgi gtk3 cairo gstreamer gst-plugins-base gst-plugins
 **Ubuntu / Debian**
 
 ```bash
-sudo apt update
 sudo apt install lua5.4 lua-lgi gir1.2-gtk-3.0 gir1.2-glib-2.0 gir1.2-gstreamer-1.0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good libcairo2
 ```
 
