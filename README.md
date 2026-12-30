@@ -16,8 +16,6 @@
 ![Luen Snbx Engine](assets/brikfall.gif)
 ![Luen Snbx Engine](assets/spawntest.gif)
 
-(the clips above are from v26.12.0 which is an exeprimental build and not available yet...)
-
 ## Installation
 
 ### Requirements
