@@ -16,8 +16,6 @@
 ![Luen Snbx Engine](assets/brikfall.gif)
 ![Luen Snbx Engine](assets/spawntest.gif)
 
-(The clips above are from v26.12.0. The appimage for this version hasn't been published yet!)
-
 ## Installation
 
 ### Requirements
